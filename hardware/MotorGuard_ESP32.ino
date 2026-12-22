@@ -1,258 +1,196 @@
+/*
+  MOTOR GUARD - ESP32 firmware (BLE)
+  Libraries: "Adafruit INA219" (Library Manager). BLE comes with the ESP32 core.
 
+  Wiring (change pins below if needed)
+    INA219  SDA=21  SCL=22  VCC=3.3V   (VIN+ / VIN- in series with motor + supply)
+    LM35    OUT=GPIO34 (ADC1)          VCC=5V (from buck converter)
+    TCRT5000 DO=GPIO27  (reflective mark on motor shaft -> 1 pulse per rev)
+    SW420   DO=GPIO25
+    Motor driver (MOSFET/relay module) IN=GPIO26 (HIGH = motor ON)
+    Common GND for everything!
+*/
 #include <Wire.h>
 #include <Adafruit_INA219.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
-#include <OneWire.h>
-#include <DallasTemperature.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
 
-// MOTORGUARD - ESP32
+// ---------- Pins ----------
+#define PIN_LM35 34
+#define PIN_IR 27
+#define PIN_VIB 25
+#define PIN_MOTOR 26
+#define MOTOR_ON_LEVEL HIGH  // set LOW for active-low relay boards
 
-// Pin configuration
-#define TEMP_PIN 4
-#define IR_PIN 32
-#define VIB_PIN 26
-#define RELAY_PIN 25
+// ---------- Settings (tune for your motor) ----------
+#define PULSES_PER_REV 1
+#define TEMP_WARN_C 50.0
+#define TEMP_DANGER_C 65.0
+#define CURR_WARN_MA 1200
+#define CURR_DANGER_MA 2000  // stall / overload
+#define VIB_WARN 25          // SW420 edges per second
+#define VIB_DANGER 60
+#define STALL_RPM 30    // motor ON but below this = stalled
+#define GRACE_MS 2500   // ignore startup inrush / spin-up
+#define TRIP_SAMPLES 3  // consecutive bad samples before trip
+#define SAMPLE_MS 500
+#define AUTO_TRIP true  // ESP32 cuts motor itself on danger
 
-// OLED configuration
-#define SCREEN_WIDTH 128
-#define SCREEN_HEIGHT 64
-#define OLED_RESET -1
+#define SERVICE_UUID "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+#define TELEM_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+#define CTRL_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a9"
 
-Adafruit_SSD1306 display(
-  SCREEN_WIDTH, SCREEN_HEIGHT,
-  &Wire, OLED_RESET
-);
+// Flags: 1=temp 2=current 4=vibration 8=stall
+struct __attribute__((packed)) Packet {
+  uint16_t rpm;
+  int16_t tempX10;
+  uint16_t current_mA;
+  uint16_t busmV;
+  uint16_t vib;
+  uint8_t status;  // 0 OK, 1 WARNING, 2 DANGER
+  uint8_t motorOn;
+  uint8_t flags;
+};
 
-// Sensors
-Adafruit_INA219 ina219;
-OneWire oneWire(TEMP_PIN);
-DallasTemperature tempSensor(&oneWire);
+Adafruit_INA219 ina;
+BLECharacteristic *telemChar;
+bool connected = false, motorOn = false, latched = false;
+uint32_t motorStartMs = 0, lastSample = 0;
+uint8_t badCount = 0;
+volatile uint32_t irCount = 0, vibCount = 0;
 
-// Settings
-const float TEMP_LIMIT = 45.0;
-const float CURRENT_LIMIT = 2.0;
-const float MOTOR_THRESHOLD = 0.15;
-
-// Set true for an active-LOW relay module
-const bool RELAY_ACTIVE_LOW = true;
-
-// RPM calculation
-volatile unsigned long pulseCount = 0;
-unsigned long lastRPMTime = 0;
-float rpm = 0;
-
-// Runtime
-unsigned long motorStartTime = 0;
-unsigned long totalRuntime = 0;
-unsigned long lastRuntimeUpdate = 0;
-
-// Sensor values
-float temperature = 0;
-float voltage = 0;
-float current = 0;
-
-bool motorOn = false;
-bool coolingOn = false;
-bool vibrationDetected = false;
-
-unsigned long vibrationCount = 0;
-int previousVibrationState = LOW;
-unsigned long lastVibrationTime = 0;
-
-// IR sensor interrupt
-void IRAM_ATTR countPulse() {
-  pulseCount++;
+void IRAM_ATTR onIr() {
+  static uint32_t last;
+  uint32_t n = micros();
+  if (n - last > 800) {
+    irCount++;
+    last = n;
+  }
+}
+void IRAM_ATTR onVib() {
+  vibCount++;
 }
 
-// Relay control
-void controlFan(bool state) {
-  coolingOn = state;
-
-  if (RELAY_ACTIVE_LOW) {
-    digitalWrite(RELAY_PIN, state ? LOW : HIGH);
-  } else {
-    digitalWrite(RELAY_PIN, state ? HIGH : LOW);
+void setMotor(bool on) {
+  if (on && latched) return;  // must reset the alarm first
+  motorOn = on;
+  digitalWrite(PIN_MOTOR, on ? MOTOR_ON_LEVEL : !MOTOR_ON_LEVEL);
+  if (on) {
+    motorStartMs = millis();
+    badCount = 0;
   }
+}
+
+class ServerCb : public BLEServerCallbacks {
+  void onConnect(BLEServer *s) {
+    connected = true;
+  }
+  void onDisconnect(BLEServer *s) {
+    connected = false;
+    BLEDevice::startAdvertising();
+  }
+};
+
+class CtrlCb : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) {
+    if (c->getLength() < 1) return;
+    uint8_t cmd = c->getData()[0];
+    if (cmd == 1) setMotor(true);
+    else if (cmd == 0) setMotor(false);
+    else if (cmd == 2) {
+      latched = false;
+      badCount = 0;
+    }  // reset alarm
+  }
+};
+
+float readTempC() {
+  uint32_t sum = 0;
+  for (int i = 0; i < 32; i++) sum += analogReadMilliVolts(PIN_LM35);
+  return (sum / 32.0) / 10.0;  // LM35 = 10 mV per deg C
 }
 
 void setup() {
   Serial.begin(115200);
-
-  pinMode(IR_PIN, INPUT_PULLUP);
-  pinMode(VIB_PIN, INPUT);
-  pinMode(RELAY_PIN, OUTPUT);
-
-  controlFan(false);
-
-  attachInterrupt(
-    digitalPinToInterrupt(IR_PIN),
-    countPulse,
-    FALLING
-  );
+  pinMode(PIN_MOTOR, OUTPUT);
+  digitalWrite(PIN_MOTOR, !MOTOR_ON_LEVEL);
+  pinMode(PIN_IR, INPUT);
+  pinMode(PIN_VIB, INPUT);
+  analogSetPinAttenuation(PIN_LM35, ADC_11db);
+  attachInterrupt(PIN_IR, onIr, FALLING);
+  attachInterrupt(PIN_VIB, onVib, CHANGE);
 
   Wire.begin(21, 22);
+  if (!ina.begin()) Serial.println("INA219 not found!");
+  ina.setCalibration_32V_2A();
 
-  // Initialize INA219
-  if (!ina219.begin()) {
-    Serial.println("INA219 not detected!");
-  }
-
-  // Initialize temperature sensor
-  tempSensor.begin();
-
-  // Initialize OLED
-  if (!display.begin(
-    SSD1306_SWITCHCAPVCC, 0x3C
-  )) {
-    Serial.println("OLED not detected!");
-  } else {
-    display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
-    display.setTextSize(2);
-    display.setCursor(10, 20);
-    display.println("MOTORGUARD");
-    display.display();
-    delay(1500);
-  }
-
-  lastRPMTime = millis();
-  lastRuntimeUpdate = millis();
-
-  Serial.println("MotorGuard Started!");
+  BLEDevice::init("MotorGuard");
+  BLEServer *server = BLEDevice::createServer();
+  server->setCallbacks(new ServerCb());
+  BLEService *svc = server->createService(SERVICE_UUID);
+  telemChar = svc->createCharacteristic(TELEM_UUID, BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ);
+  telemChar->addDescriptor(new BLE2902());
+  BLECharacteristic *ctrl = svc->createCharacteristic(CTRL_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  ctrl->setCallbacks(new CtrlCb());
+  svc->start();
+  BLEAdvertising *adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID(SERVICE_UUID);
+  adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+  Serial.println("MotorGuard ready");
 }
 
 void loop() {
+  if (millis() - lastSample < SAMPLE_MS) return;
+  uint32_t dt = millis() - lastSample;
+  lastSample = millis();
 
-  unsigned long now = millis();
+  noInterrupts();
+  uint32_t ir = irCount, vb = vibCount;
+  irCount = 0;
+  vibCount = 0;
+  interrupts();
 
-  // 1. Temperature reading
-  tempSensor.requestTemperatures();
-  float newTemp = tempSensor.getTempCByIndex(0);
+  float rpm = ir * (60000.0 / dt) / PULSES_PER_REV;
+  float vibS = vb * (1000.0 / dt);
+  float temp = readTempC();
+  float cur = fabs(ina.getCurrent_mA());
+  float busV = ina.getBusVoltage_V();
 
-  if (newTemp != DEVICE_DISCONNECTED_C &&
-      newTemp >= -55 && newTemp <= 125) {
-    temperature = newTemp;
+  bool grace = motorOn && (millis() - motorStartMs < GRACE_MS);
+  uint8_t warn = 0, danger = 0;
+
+  if (temp >= TEMP_DANGER_C) danger |= 1;
+  else if (temp >= TEMP_WARN_C) warn |= 1;
+  if (!grace) {
+    if (cur >= CURR_DANGER_MA) danger |= 2;
+    else if (cur >= CURR_WARN_MA) warn |= 2;
+    if (motorOn && rpm < STALL_RPM && cur > 300) danger |= 8;
+  }
+  if (motorOn && !grace) {
+    if (vibS >= VIB_DANGER) danger |= 4;
+    else if (vibS >= VIB_WARN) warn |= 4;
   }
 
-  // 2. INA219 readings
-  voltage = ina219.getBusVoltage_V();
-  current = ina219.getCurrent_mA() / 1000.0;
-
-  // 3. Motor ON/OFF detection
-  motorOn = current > MOTOR_THRESHOLD;
-
-  // 4. Runtime calculation
-  if (motorOn) {
-    totalRuntime += now - lastRuntimeUpdate;
+  badCount = danger ? badCount + 1 : 0;
+  if (AUTO_TRIP && badCount >= TRIP_SAMPLES) {
+    setMotor(false);
+    latched = true;
   }
 
-  lastRuntimeUpdate = now;
+  Packet p;
+  p.rpm = (uint16_t)rpm;
+  p.tempX10 = (int16_t)(temp * 10);
+  p.current_mA = (uint16_t)cur;
+  p.busmV = (uint16_t)(busV * 1000);
+  p.vib = (uint16_t)vibS;
+  p.status = (danger || latched) ? 2 : (warn ? 1 : 0);
+  p.motorOn = motorOn;
+  p.flags = danger | warn | (latched ? 0x80 : 0);  // 0x80 = latched trip
 
-  // 5. RPM calculation (one pulse per revolution)
-  if (now - lastRPMTime >= 1000) {
-
-    noInterrupts();
-    unsigned long pulses = pulseCount;
-    pulseCount = 0;
-    interrupts();
-
-    rpm = pulses * 60.0;
-    lastRPMTime = now;
-  }
-
-  // 6. Vibration detection
-  int vibrationState = digitalRead(VIB_PIN);
-
-  vibrationDetected = false;
-
-  if (vibrationState == HIGH &&
-      previousVibrationState == LOW &&
-      now - lastVibrationTime > 200) {
-
-    vibrationCount++;
-    vibrationDetected = true;
-    lastVibrationTime = now;
-  }
-
-  previousVibrationState = vibrationState;
-
-  // 7. Automatic cooling control
-  if (temperature >= TEMP_LIMIT) {
-    controlFan(true);
-  }
-  else if (temperature <= TEMP_LIMIT - 3) {
-    controlFan(false);
-  }
-
-  // 8. OLED dashboard
-  display.clearDisplay();
-
-  display.setTextSize(1);
-  display.setCursor(0, 0);
-  display.println("MOTORGUARD MONITOR");
-
-  display.drawLine(0, 11, 128, 11, SSD1306_WHITE);
-
-  display.setCursor(0, 16);
-  display.print("Temp: ");
-  display.print(temperature, 1);
-  display.println(" C");
-
-  display.setCursor(0, 27);
-  display.print("RPM: ");
-  display.println(rpm, 0);
-
-  display.setCursor(0, 38);
-  display.print("Voltage: ");
-  display.print(voltage, 2);
-  display.println(" V");
-
-  display.setCursor(0, 49);
-  display.print("Current: ");
-  display.print(current, 2);
-  display.println(" A");
-
-  display.display();
-
-  // 9. Serial monitoring
-  Serial.println("----- MOTORGUARD -----");
-
-  Serial.print("Temperature: ");
-  Serial.println(temperature);
-
-  Serial.print("RPM: ");
-  Serial.println(rpm);
-
-  Serial.print("Voltage: ");
-  Serial.println(voltage);
-
-  Serial.print("Current: ");
-  Serial.println(current);
-
-  Serial.print("Motor: ");
-  Serial.println(motorOn ? "ON" : "OFF");
-
-  Serial.print("Cooling: ");
-  Serial.println(coolingOn ? "ON" : "OFF");
-
-  Serial.print("Vibration events: ");
-  Serial.println(vibrationCount);
-
-  Serial.print("Runtime (seconds): ");
-  Serial.println(totalRuntime / 1000);
-
-  if (temperature >= TEMP_LIMIT) {
-    Serial.println("WARNING: HIGH TEMPERATURE!");
-  }
-
-  if (current > CURRENT_LIMIT) {
-    Serial.println("WARNING: HIGH CURRENT!");
-  }
-
-  if (vibrationDetected) {
-    Serial.println("WARNING: VIBRATION DETECTED!");
-  }
-
-  delay(500);
+  telemChar->setValue((uint8_t *)&p, sizeof(p));
+  if (connected) telemChar->notify();
+  Serial.printf("rpm=%.0f T=%.1fC I=%.0fmA V=%.2f vib=%.0f st=%u\n", rpm, temp, cur, busV, vibS, p.status);
 }
